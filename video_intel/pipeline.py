@@ -20,7 +20,6 @@ from .utils import (
     extract_frames,
     extract_keywords_llm,
     format_timestamp,
-    frame_timestamp,
     merge_segments,
     video_duration,
 )
@@ -108,18 +107,21 @@ def transcribe(audio_path: Path, model_size: str = "small", language: str | None
 # 3. 抽帧 + 视觉标注 (细处理)
 # ---------------------------------------------------------------------------
 
-def annotate_frames(frames: list[Path], interval: float) -> list[dict]:
-    """逐帧视觉标注, 返回 [{frame, time, 景别, 视角, 画面, 运镜}]"""
+def annotate_frames(frames: list[tuple[Path, float]]) -> list[dict]:
+    """逐帧视觉标注。frames 为 [(帧文件, 时间秒), ...]。
+
+    返回 [{frame, time, 景别, 视角, 画面, 运镜}] —— time 用真实时间戳 (MM:SS)。
+    """
     results = []
-    for i, fp in enumerate(frames):
-        print(f"[视觉] 标注帧 {i+1}/{len(frames)} @{frame_timestamp(i, interval)} ...")
+    for i, (fp, t_sec) in enumerate(frames):
+        print(f"[视觉] 标注帧 {i+1}/{len(frames)} @{format_timestamp(t_sec)} ...")
         try:
             desc = describe_frame(fp)
         except Exception as e:  # Ollama 不可用时降级
             desc = {"画面": f"(标注失败: {e})"}
         results.append({
             "frame": fp.name,
-            "time": frame_timestamp(i, interval),
+            "time": format_timestamp(t_sec),
             "景别": desc.get("景别", ""),
             "视角": desc.get("视角", ""),
             "画面": desc.get("画面", ""),
@@ -258,11 +260,11 @@ def run_pipeline(
     storyboard: list[dict] = []
     viral_reason = ""
     if vision:
-        interval = frame_interval if frame_interval else max(3.0, duration / 20)
-        print(f"[3/5] 抽帧 (间隔 {interval:.1f}s) ...")
-        frames = extract_frames(video, workdir / "frames", interval=interval)
+        print("[3/5] 抽帧 (场景检测, 每镜头取中间帧) ...")
+        frames = extract_frames(video, workdir / "frames",
+                                interval=frame_interval)
         print(f"[4/5] 视觉标注 {len(frames)} 帧 (本地 Ollama) ...")
-        frames_meta = annotate_frames(frames, interval)
+        frames_meta = annotate_frames(frames)
         storyboard = build_storyboard(trans["segments"], frames_meta, duration)
     else:
         print("[3/5] 粗处理模式: 跳过抽帧/视觉 (细处理用 --vision)")
@@ -327,11 +329,11 @@ def _run_local_file(
     storyboard: list[dict] = []
     viral_reason = ""
     if vision:
-        print("[3/4] 抽帧 (自适应间隔) ...")
-        interval = frame_interval if frame_interval else max(3.0, duration / 20)
-        frames = extract_frames(video, workdir / "frames", interval=interval)
+        print("[3/4] 抽帧 (场景检测, 每镜头取中间帧) ...")
+        frames = extract_frames(video, workdir / "frames",
+                                interval=frame_interval)
         print(f"[4/4] 视觉标注 {len(frames)} 帧 ...")
-        frames_meta = annotate_frames(frames, interval)
+        frames_meta = annotate_frames(frames)
         storyboard = build_storyboard(trans["segments"], frames_meta, duration)
     else:
         print("[3/4] 粗处理模式: 跳过抽帧/视觉 (细处理用 --vision)")

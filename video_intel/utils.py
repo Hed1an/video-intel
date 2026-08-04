@@ -32,29 +32,70 @@ def extract_audio(video_path: Path, out_path: Path) -> Path:
 
 
 def extract_frames(
-    video_path: Path, out_dir: Path, interval: float = 3.0, max_frames: int = 20
-) -> list[Path]:
-    """按时间间隔抽帧 (jpg)。返回帧文件列表 (已排序)。
+    video_path: Path, out_dir: Path, interval: float = 0.0, max_frames: int = 20
+) -> list[tuple[Path, float]]:
+    """抽关键帧。返回 [(帧文件, 时间秒), ...] 按时间排序。
+
+    - interval > 0: 固定间隔抽帧 (ffmpeg fps 采样)
+    - interval = 0 (默认): 场景检测抽帧 (PySceneDetect), 每个镜头取 1 帧中间帧
+      —— 比固定间隔更准: 短镜头不漏、长镜头不重复, 且帧数天然受镜头数约束。
 
     max_frames 上限防止长视频抽太多帧 —— 本地视觉模型每帧推理数十秒,
     20 帧已足够看出镜头语言, 再多就是浪费 (钱和时间都是成本)。
     """
     out_dir.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
-        [
-            FFMPEG, "-y", "-i", str(video_path),
-            "-vf", f"fps=1/{interval},scale=480:-1",
-            "-q:v", "3",
-            str(out_dir / "frame_%04d.jpg"),
-        ],
-        check=True, capture_output=True,
-    )
-    frames = sorted(out_dir.glob("frame_*.jpg"))
-    # 帧数上限 (防止超长视频爆帧)
-    if len(frames) > max_frames:
-        keep = frames[:: len(frames) // max_frames + 1][:max_frames]
-        frames = keep
-    return frames
+    if interval > 0:
+        subprocess.run(
+            [
+                FFMPEG, "-y", "-i", str(video_path),
+                "-vf", f"fps=1/{interval},scale=480:-1",
+                "-q:v", "3",
+                str(out_dir / "frame_%04d.jpg"),
+            ],
+            check=True, capture_output=True,
+        )
+        frames = sorted(out_dir.glob("frame_*.jpg"))
+        # 帧数上限
+        if len(frames) > max_frames:
+            keep = frames[:: len(frames) // max_frames + 1][:max_frames]
+            frames = keep
+        return [(f, i * interval) for i, f in enumerate(frames)]
+
+    # 场景检测抽帧
+    import cv2
+    from scenedetect import ContentDetector, SceneManager, open_video
+
+    video = open_video(str(video_path))
+    sm = SceneManager()
+    sm.add_detector(ContentDetector(threshold=27.0))
+    sm.detect_scenes(video=video)
+    scene_list = sm.get_scene_list()
+    if not scene_list:
+        # 无场景切换 (单镜头视频) → 退回固定间隔
+        return extract_frames(video_path, out_dir, interval=3.0, max_frames=max_frames)
+
+    cap = cv2.VideoCapture(str(video_path))
+    fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+    result: list[tuple[Path, float]] = []
+    try:
+        for i, scene in enumerate(scene_list[:max_frames]):
+            start = scene[0].get_frames()
+            end = scene[1].get_frames()
+            mid = (start + end) // 2
+            cap.set(cv2.CAP_PROP_POS_FRAMES, mid)
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                continue
+            # 缩到宽 480 再存, 省显存和推理时间
+            h, w = frame.shape[:2]
+            if w > 480:
+                frame = cv2.resize(frame, (480, int(h * 480 / w)))
+            fp = out_dir / f"scene_{i:04d}.jpg"
+            if cv2.imwrite(str(fp), frame):
+                result.append((fp, mid / fps))
+    finally:
+        cap.release()
+    return result
 
 
 def video_duration(video_path: Path) -> float:

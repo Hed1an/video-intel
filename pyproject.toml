@@ -1,0 +1,15 @@
+[project]
+name = "video-intel"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = [
+    "faster-whisper>=1.2.1",
+    "yt-dlp>=2026.7.4",
+]
+
+[project.scripts]
+video-intel = "video_intel.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"

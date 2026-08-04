@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+dist/
+build/
+*.egg-info/
+
+# 输出与临时文件
+out/
+*.wav
+*.mp4
+*.mkv
+
+# 环境
+.env
+cookies.txt
+
+# 编辑器
+.vscode/
+.idea/

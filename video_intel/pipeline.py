@@ -1,0 +1,355 @@
+"""核心流水线: 下载 → 转录 → [抽帧+视觉标注] → 关键词/分镜表/爆款原因。
+
+两档模式:
+- 粗处理 (默认): 语音转文字 + 关键词。快, 全样本跑。
+- 细处理 (--vision): 粗处理 + 抽帧 + 视觉标注 + 分镜表 + 爆款原因。
+  只对粗处理里最好的 TOP 视频用。
+
+音频是中间产物, 转录完即删 —— 爆款拆解只留 BGM 名字, 不存音频文件。
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+
+from .utils import (
+    describe_frame,
+    extract_audio,
+    extract_frames,
+    extract_keywords_llm,
+    format_timestamp,
+    frame_timestamp,
+    merge_segments,
+    video_duration,
+)
+
+
+# ---------------------------------------------------------------------------
+# 1. 下载
+# ---------------------------------------------------------------------------
+
+def download_video(url: str, out_dir: Path) -> tuple[Path, dict]:
+    """用 yt-dlp 下载视频到 out_dir。
+
+    返回 (视频文件路径, info 字典) —— info 里含 title/description/tags,
+    用于提取 BGM 名字 (爆款拆解只留 BGM 名, 不存音频文件)。
+    """
+    import yt_dlp
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ydl_opts = {
+        "outtmpl": str(out_dir / "%(title).50s.%(ext)s"),
+        "quiet": True,
+        "no_warnings": True,
+        # 抖音/小红书等需要 cookies 的场景, 用户可用 --cookies 传入
+        "format": "bv*[height<=720]+ba/b[height<=720]/best",
+        "merge_output_format": "mp4",
+    }
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+        if info.get("requested_downloads"):
+            for d in info["requested_downloads"]:
+                fp = d.get("filepath")
+                if fp and Path(fp).exists():
+                    return Path(fp), info
+        candidates = sorted(out_dir.glob("*.mp4"), key=lambda p: p.stat().st_mtime)
+        if candidates:
+            return candidates[-1], info
+        raise RuntimeError(f"下载完成但找不到文件: {url}")
+
+
+def extract_bgm_name(info: dict) -> str:
+    """从 yt-dlp info 提取 BGM 名字 (title/description/tags 常见 'BGM: xxx')。
+
+    拿不到就返回空串 —— BGM 名缺失不影响流水线, 人工看视频时补一下即可。
+    """
+    import re
+
+    haystack = " ".join([
+        str(info.get("title", "")),
+        str(info.get("description", "")),
+        " ".join(info.get("tags", []) or []),
+    ])
+    for pat in [r"BGM[:：]\s*([^\n，,。]{1,40})",
+                r"音乐[:：]\s*([^\n，,。]{1,40})",
+                r"原声[:：]\s*([^\n，,。]{1,40})"]:
+        m = re.search(pat, haystack)
+        if m:
+            return m.group(1).strip()
+    return ""
+
+
+# ---------------------------------------------------------------------------
+# 2. 转录
+# ---------------------------------------------------------------------------
+
+def transcribe(audio_path: Path, model_size: str = "small", language: str | None = None) -> dict:
+    """faster-whisper 转录。返回 {segments, full_text}。
+
+    language=None 时自动检测 (中英混排/纯英文视频都能处理)。
+    vad_filter 默认关闭: Silero VAD 会把带 BGM 的视频 (抖音爆款常态) 整段误删。
+    """
+    from faster_whisper import WhisperModel
+
+    print(f"[转录] 加载模型 {model_size} ...")
+    model = WhisperModel(model_size, device="cpu", compute_type="int8")
+    kwargs: dict = {"vad_filter": False}
+    if language:
+        kwargs["language"] = language
+    segments, _info = model.transcribe(str(audio_path), **kwargs)
+    segs = merge_segments(segments)
+    full_text = "".join(s["text"] for s in segs)
+    return {"segments": segs, "full_text": full_text}
+
+
+# ---------------------------------------------------------------------------
+# 3. 抽帧 + 视觉标注 (细处理)
+# ---------------------------------------------------------------------------
+
+def annotate_frames(frames: list[Path], interval: float) -> list[dict]:
+    """逐帧视觉标注, 返回 [{frame, time, 景别, 视角, 画面, 运镜}]"""
+    results = []
+    for i, fp in enumerate(frames):
+        print(f"[视觉] 标注帧 {i+1}/{len(frames)} @{frame_timestamp(i, interval)} ...")
+        try:
+            desc = describe_frame(fp)
+        except Exception as e:  # Ollama 不可用时降级
+            desc = {"画面": f"(标注失败: {e})"}
+        results.append({
+            "frame": fp.name,
+            "time": frame_timestamp(i, interval),
+            "景别": desc.get("景别", ""),
+            "视角": desc.get("视角", ""),
+            "画面": desc.get("画面", ""),
+            "运镜": desc.get("运镜", ""),
+        })
+    return results
+
+
+def build_storyboard(segments: list[dict], frames_meta: list[dict], duration: float) -> list[dict]:
+    """把转录段和帧标注按时间轴合并成逐镜头的分镜表。"""
+    rows = []
+    for fm in frames_meta:
+        t = fm["time"]
+        mm, ss = t.split(":")
+        t_sec = int(mm) * 60 + int(ss)
+        speech = [
+            s["text"] for s in segments
+            if abs(s["start"] - t_sec) < 2.0 or (s["start"] <= t_sec <= s["end"])
+        ]
+        rows.append({
+            "镜头": len(rows) + 1,
+            "时间": t,
+            "景别": fm["景别"],
+            "视角": fm["视角"],
+            "运镜": fm["运镜"],
+            "画面": fm["画面"],
+            "口播": " / ".join(speech)[:120] if speech else "",
+        })
+    return rows
+
+
+def explain_viral_reason(storyboard: list[dict], keywords: list[str], full_text: str) -> str:
+    """细处理: 综合分镜表+关键词+口播, 用本地 LLM 分析爆款原因。"""
+    if not storyboard:
+        return ""
+    try:
+        from .utils import ollama_generate
+
+        sb_preview = "\n".join(
+            f"{r['时间']} {r['景别']}/{r['视角']}/{r['运镜']} {r['画面']}"
+            for r in storyboard[:10]
+        )
+        prompt = (
+            "你是短视频爆款分析专家。根据下面的分镜表和关键词, 用 3-5 句话分析"
+            "这条视频为什么能爆: 钩子怎么抓人的、节奏/镜头语言有什么特点、"
+            "戳中了观众什么心理、可复制的套路是什么。\n\n"
+            f"关键词: {'、'.join(keywords)}\n\n"
+            f"分镜表:\n{sb_preview}\n\n"
+            f"口播摘录:\n{full_text[:800]}"
+        )
+        return ollama_generate(prompt, timeout=300).strip()
+    except Exception:
+        return ""
+
+
+# ---------------------------------------------------------------------------
+# 4. 输出
+# ---------------------------------------------------------------------------
+
+def render_markdown(
+    title: str,
+    url: str,
+    duration: float,
+    bgm: str,
+    keywords: list[str],
+    storyboard: list[dict],
+    viral_reason: str,
+    full_text: str,
+) -> str:
+    lines = [
+        f"# {title}",
+        "",
+        f"- 来源: {url}",
+        f"- 时长: {duration:.0f} 秒",
+        f"- BGM: {bgm if bgm else '(未标注, 看视频时补)'}",
+        "",
+        "## 关键词",
+        "、".join(keywords) if keywords else "(未提取)",
+    ]
+    if viral_reason:
+        lines += ["", "## 爆款原因分析", "", viral_reason]
+    if storyboard:
+        lines += [
+            "",
+            "## 分镜表",
+            "",
+            "| 镜头 | 时间 | 景别 | 视角 | 运镜 | 画面 | 口播 |",
+            "|---|---|---|---|---|---|---|",
+        ]
+        for r in storyboard:
+            lines.append(
+                f"| {r['镜头']} | {r['时间']} | {r['景别']} | {r['视角']} | "
+                f"{r['运镜']} | {r['画面']} | {r['口播']} |"
+            )
+    lines += ["", "## 口播全文", "", full_text[:4000] if full_text else "(无口播/纯BGM视频)"]
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# 主流水线 (URL 模式)
+# ---------------------------------------------------------------------------
+
+def run_pipeline(
+    url: str,
+    workdir: Path,
+    model_size: str = "small",
+    frame_interval: float = 0.0,
+    top_keywords: int = 15,
+    vision: bool = False,
+    cookies: str | None = None,
+) -> dict:
+    """跑流水线。vision=False = 粗处理(转录+关键词); vision=True = 细处理(+分镜+爆款原因)。"""
+    t0 = time.time()
+    workdir.mkdir(parents=True, exist_ok=True)
+    raw_dir = workdir / "raw"
+
+    # 1. 下载
+    print(f"[1/5] 下载视频: {url}")
+    video, info = download_video(url, raw_dir)
+    print(f"      视频: {video.name}")
+    duration = video_duration(video)
+    bgm = extract_bgm_name(info)
+
+    # 2. 转录 (音频是中间产物, 用完即删)
+    print("[2/5] 转录音频 ...")
+    audio = workdir / "audio.wav"
+    try:
+        extract_audio(video, audio)
+        trans = transcribe(audio, model_size=model_size)
+    finally:
+        if audio.exists():
+            audio.unlink()  # 只留 BGM 名字, 不存音频文件
+            print("      (临时音频已删除)")
+
+    # 3-4. 细处理: 抽帧 + 视觉标注 + 爆款原因
+    storyboard: list[dict] = []
+    viral_reason = ""
+    if vision:
+        interval = frame_interval if frame_interval else max(3.0, duration / 20)
+        print(f"[3/5] 抽帧 (间隔 {interval:.1f}s) ...")
+        frames = extract_frames(video, workdir / "frames", interval=interval)
+        print(f"[4/5] 视觉标注 {len(frames)} 帧 (本地 Ollama) ...")
+        frames_meta = annotate_frames(frames, interval)
+        storyboard = build_storyboard(trans["segments"], frames_meta, duration)
+    else:
+        print("[3/5] 粗处理模式: 跳过抽帧/视觉 (细处理用 --vision)")
+
+    # 5. 关键词 + 报告
+    print("[5/5] 提取关键词, 生成报告 ...")
+    keywords = extract_keywords_llm(trans["full_text"], top=top_keywords) if trans["full_text"].strip() else []
+    if vision:
+        viral_reason = explain_viral_reason(storyboard, keywords, trans["full_text"])
+    title = video.stem
+    md = render_markdown(title, url, duration, bgm, keywords, storyboard, viral_reason, trans["full_text"])
+    report = workdir / f"{title}.md"
+    report.write_text(md, encoding="utf-8")
+
+    data = {
+        "url": url, "title": title, "duration": duration, "bgm": bgm,
+        "keywords": keywords, "storyboard": storyboard,
+        "viral_reason": viral_reason, "transcript": trans["full_text"],
+    }
+    (workdir / f"{title}.json").write_text(
+        json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+    print(f"\n✅ 完成, 用时 {time.time()-t0:.0f}s")
+    print(f"   报告: {report}")
+    return {"report_path": report, "keywords": keywords,
+            "storyboard": storyboard, "viral_reason": viral_reason,
+            "transcript": trans["full_text"]}
+
+
+# ---------------------------------------------------------------------------
+# 本地文件模式 (跳过下载)
+# ---------------------------------------------------------------------------
+
+def _run_local_file(
+    video: Path,
+    workdir: Path,
+    model_size: str = "small",
+    frame_interval: float = 0.0,
+    top_keywords: int = 15,
+    vision: bool = False,
+) -> dict:
+    """输入为本地视频文件时, 从转录开始跑。"""
+    import json as _json
+
+    t0 = time.time()
+    workdir.mkdir(parents=True, exist_ok=True)
+
+    duration = video_duration(video)
+    print(f"[1/4] 本地视频: {video.name} ({duration:.0f}s)")
+
+    print("[2/4] 转录音频 ...")
+    audio = workdir / "audio.wav"
+    try:
+        extract_audio(video, audio)
+        trans = transcribe(audio, model_size=model_size)
+    finally:
+        if audio.exists():
+            audio.unlink()
+            print("      (临时音频已删除)")
+
+    storyboard: list[dict] = []
+    viral_reason = ""
+    if vision:
+        print("[3/4] 抽帧 (自适应间隔) ...")
+        interval = frame_interval if frame_interval else max(3.0, duration / 20)
+        frames = extract_frames(video, workdir / "frames", interval=interval)
+        print(f"[4/4] 视觉标注 {len(frames)} 帧 ...")
+        frames_meta = annotate_frames(frames, interval)
+        storyboard = build_storyboard(trans["segments"], frames_meta, duration)
+    else:
+        print("[3/4] 粗处理模式: 跳过抽帧/视觉 (细处理用 --vision)")
+
+    keywords = extract_keywords_llm(trans["full_text"], top=top_keywords) if trans["full_text"].strip() else []
+    if vision:
+        viral_reason = explain_viral_reason(storyboard, keywords, trans["full_text"])
+    title = video.stem
+    md = render_markdown(title, str(video), duration, "", keywords, storyboard, viral_reason, trans["full_text"])
+    report = workdir / f"{title}.md"
+    report.write_text(md, encoding="utf-8")
+    (workdir / f"{title}.json").write_text(
+        _json.dumps({"title": title, "duration": duration, "bgm": "",
+                     "keywords": keywords, "storyboard": storyboard,
+                     "viral_reason": viral_reason, "transcript": trans["full_text"]},
+                    ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    print(f"\n✅ 完成, 用时 {time.time()-t0:.0f}s")
+    return {"report_path": report, "keywords": keywords,
+            "storyboard": storyboard, "viral_reason": viral_reason,
+            "transcript": trans["full_text"]}

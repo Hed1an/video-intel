@@ -61,8 +61,9 @@ def download_video(url: str, out_dir: Path) -> tuple[Path, dict]:
 
 
 def extract_bgm_name(info: dict) -> str:
-    """从 yt-dlp info 提取 BGM 名字 (title/description/tags 常见 'BGM: xxx')。
+    """从 yt-dlp info 提取 BGM 名字 (title/description 常见 'BGM: xxx')。
 
+    只搜 title + description, 不搜 tags —— tags 常是主题词不是配乐名。
     拿不到就返回空串 —— BGM 名缺失不影响流水线, 人工看视频时补一下即可。
     """
     import re
@@ -70,7 +71,6 @@ def extract_bgm_name(info: dict) -> str:
     haystack = " ".join([
         str(info.get("title", "")),
         str(info.get("description", "")),
-        " ".join(info.get("tags", []) or []),
     ])
     for pat in [r"BGM[:：]\s*([^\n，,。]{1,40})",
                 r"音乐[:：]\s*([^\n，,。]{1,40})",

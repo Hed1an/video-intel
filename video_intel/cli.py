@@ -37,6 +37,8 @@ def _add_common(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--cookies", help="yt-dlp cookies 文件 (抖音/小红书可能需要)")
     parser.add_argument("--vision-model", default="qwen3-vl:4b",
                         help="Ollama 视觉模型 (默认 qwen3-vl:4b)")
+    parser.add_argument("--db", action="store_true",
+                        help="分析结果入库 (SQLite data/video-intel.db)")
 
 
 def main() -> None:
@@ -65,6 +67,13 @@ def main() -> None:
                           help="筛选并拆解前 N 个爆款 (默认 5)")
     _add_common(p_search)
 
+    # db 子命令
+    p_db = sub.add_parser("db", help="数据库: 查看统计/关键词排行/爆款排行")
+    p_db.add_argument("action", nargs="?", default="stats",
+                      choices=["stats", "keywords", "videos"],
+                      help="stats=统计 | keywords=关键词排行 | videos=爆款排行 (默认 stats)")
+    p_db.add_argument("--limit", type=int, default=20, help="返回条数 (默认 20)")
+
     args = parser.parse_args()
 
     # 配置视觉模型
@@ -77,6 +86,8 @@ def main() -> None:
         _run_analyze(args)
     elif cmd == "search":
         _run_search(args)
+    elif cmd == "db":
+        _run_db(args)
 
 
 def _run_analyze(args) -> None:
@@ -96,6 +107,7 @@ def _run_analyze(args) -> None:
             frame_interval=args.frame_interval,
             top_keywords=args.top_keywords, vision=args.vision,
             vision_backend=args.vision_backend, cookies=args.cookies,
+            save_db=args.db,
         )
         print(f"\n✅ 批量完成: {len(results)} 条, 报告见 {output}")
         return
@@ -111,7 +123,8 @@ def _run_analyze(args) -> None:
         result = run_pipeline(target, output, model_size=args.model,
                               frame_interval=args.frame_interval,
                               top_keywords=args.top_keywords, vision=args.vision,
-                              vision_backend=args.vision_backend, cookies=args.cookies)
+                              vision_backend=args.vision_backend, cookies=args.cookies,
+                              save_db=args.db)
         print(f"报告: {result['report_path']}")
     else:
         print("❌ analyze 需要一个目标: URL、本地文件路径, 或 --urls-file 批量模式。")
@@ -135,8 +148,34 @@ def _run_search(args) -> None:
         vision=args.vision,
         vision_backend=args.vision_backend,
         cookies=args.cookies,
+        save_db=args.db,
     )
     print(f"\n✅ 共拆解 {len(results)} 条, 报告见 {Path(args.output)}")
+    return
+
+
+def _run_db(args) -> None:
+    """数据库查询子命令: stats / keywords / videos。"""
+    from .db import db_stats, init_db, top_keywords, top_videos
+
+    init_db()
+    if args.action == "keywords":
+        rows = top_keywords(limit=args.limit)
+        print(f"📊 关键词排行 TOP {len(rows)}:")
+        print(f"  {'关键词':<16} {'来源':<6} {'出现次数'}")
+        for r in rows:
+            print(f"  {r['keyword'][:15]:<16} {r['source']:<6} {r['cnt']}")
+    elif args.action == "videos":
+        rows = top_videos(limit=args.limit)
+        print(f"📊 爆款排行 TOP {len(rows)}:")
+        for r in rows:
+            mode = "🔍细" if r["mode"] == "vision" else "粗"
+            print(f"  [{mode}] {r['title'][:40]} | 播放{r['view_count']} 赞{r['like_count']} | {r['platform']}")
+    else:
+        s = db_stats()
+        print("🗄️ 数据库统计 (data/video-intel.db):")
+        for k, v in s.items():
+            print(f"  {k:<12} {v} 条")
 
 
 if __name__ == "__main__":

@@ -228,8 +228,10 @@ def run_pipeline(
     vision: bool = False,
     vision_backend: str = "codex",
     cookies: str | None = None,
+    save_db: bool = False,
 ) -> dict:
-    """跑流水线。vision=False = 粗处理(转录+关键词); vision=True = 细处理(+分镜+爆款原因)。"""
+    """跑流水线。vision=False = 粗处理(转录+关键词); vision=True = 细处理(+分镜+爆款原因)。
+    save_db=True 时自动入库 (SQLite, 见 db.py)。"""
     t0 = time.time()
     workdir.mkdir(parents=True, exist_ok=True)
     raw_dir = workdir / "raw"
@@ -292,6 +294,16 @@ def run_pipeline(
 
     print(f"\n✅ 完成, 用时 {time.time()-t0:.0f}s")
     print(f"   报告: {report}")
+    if save_db:
+        from .db import save_analysis
+        vid = save_analysis(
+            {"url": url, "title": title, "duration": duration, "bgm": bgm,
+             "keywords": keywords, "storyboard": storyboard,
+             "viral_reason": viral_reason, "transcript": trans["full_text"],
+             "comments": comments, "comment_keywords": comment_keywords},
+            platform=_platform_of(url),
+        )
+        print(f"   🗄️ 已入库 video_id={vid}")
     return {"report_path": report, "keywords": keywords,
             "storyboard": storyboard, "viral_reason": viral_reason,
             "transcript": trans["full_text"]}
@@ -493,6 +505,7 @@ def search_and_analyze(
     vision: bool = False,
     vision_backend: str = "codex",
     cookies: str | None = None,
+    save_db: bool = False,
 ) -> list[dict]:
     """关键词 → 检索 → 按播放量筛选 TOP → 逐个拆解。"""
     print(f"[检索] 关键词「{keyword}」平台 {platform} ...")
@@ -507,7 +520,8 @@ def search_and_analyze(
             res = run_pipeline(r["url"], out, model_size=model_size,
                                frame_interval=frame_interval,
                                top_keywords=top_keywords, vision=vision,
-                               vision_backend=vision_backend, cookies=cookies)
+                               vision_backend=vision_backend, cookies=cookies,
+                               save_db=save_db)
             res["source"] = r
             analyzed.append(res)
         except Exception as e:
@@ -518,6 +532,22 @@ def search_and_analyze(
 def _safe_name(title: str) -> str:
     import re
     return re.sub(r'[\\/:*?"<>|]', "_", title)[:30]
+
+
+def _platform_of(url: str) -> str:
+    """从 URL 粗判平台。"""
+    u = url.lower()
+    if "bilibili" in u or "b23.tv" in u:
+        return "bilibili"
+    if "youtube" in u or "youtu.be" in u:
+        return "youtube"
+    if "douyin" in u or "v.douyin" in u:
+        return "douyin"
+    if "xiaohongshu" in u or "xhslink" in u:
+        return "xiaohongshu"
+    if u.startswith("local:"):
+        return "local"
+    return "other"
 
 
 # ---------------------------------------------------------------------------
@@ -533,6 +563,7 @@ def batch_analyze(
     vision: bool = False,
     vision_backend: str = "codex",
     cookies: str | None = None,
+    save_db: bool = False,
 ) -> list[dict]:
     """从 txt 文件批量读取视频链接逐个拆解。每行一个 URL (可带 # 注释)。
 
@@ -555,7 +586,8 @@ def batch_analyze(
             res = run_pipeline(url, out, model_size=model_size,
                                frame_interval=frame_interval,
                                top_keywords=top_keywords, vision=vision,
-                               vision_backend=vision_backend, cookies=cookies)
+                               vision_backend=vision_backend, cookies=cookies,
+                               save_db=save_db)
             analyzed.append(res)
         except Exception as e:
             print(f"  ⚠️ 拆解失败: {e}")

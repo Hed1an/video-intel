@@ -19,3 +19,6 @@ cookies.txt
 # 编辑器
 .vscode/
 .idea/
+
+# 数据库文件 (用户数据, 不入库)
+data/

@@ -20,6 +20,7 @@ from .utils import (
     extract_frames,
     extract_keywords_llm,
     format_timestamp,
+    llm_text,
     merge_segments,
     video_duration,
 )
@@ -107,27 +108,17 @@ def transcribe(audio_path: Path, model_size: str = "small", language: str | None
 # 3. 抽帧 + 视觉标注 (细处理)
 # ---------------------------------------------------------------------------
 
-def annotate_frames(frames: list[tuple[Path, float]]) -> list[dict]:
-    """逐帧视觉标注。frames 为 [(帧文件, 时间秒), ...]。
+def annotate_frames(
+    frames: list[tuple[Path, float]], backend: str = "codex"
+) -> list[dict]:
+    """批量视觉标注。frames 为 [(帧文件, 时间秒), ...]。
 
+    backend: codex (推荐) | ollama (本地兜底) | kimi (预留)。
     返回 [{frame, time, 景别, 视角, 画面, 运镜}] —— time 用真实时间戳 (MM:SS)。
     """
-    results = []
-    for i, (fp, t_sec) in enumerate(frames):
-        print(f"[视觉] 标注帧 {i+1}/{len(frames)} @{format_timestamp(t_sec)} ...")
-        try:
-            desc = describe_frame(fp)
-        except Exception as e:  # Ollama 不可用时降级
-            desc = {"画面": f"(标注失败: {e})"}
-        results.append({
-            "frame": fp.name,
-            "time": format_timestamp(t_sec),
-            "景别": desc.get("景别", ""),
-            "视角": desc.get("视角", ""),
-            "画面": desc.get("画面", ""),
-            "运镜": desc.get("运镜", ""),
-        })
-    return results
+    from .utils import describe_frames_batch
+
+    return describe_frames_batch(frames, backend=backend)
 
 
 def build_storyboard(segments: list[dict], frames_meta: list[dict], duration: float) -> list[dict]:
@@ -154,12 +145,10 @@ def build_storyboard(segments: list[dict], frames_meta: list[dict], duration: fl
 
 
 def explain_viral_reason(storyboard: list[dict], keywords: list[str], full_text: str) -> str:
-    """细处理: 综合分镜表+关键词+口播, 用本地 LLM 分析爆款原因。"""
+    """细处理: 综合分镜表+关键词+口播, 用 LLM (DeepSeek 优先) 分析爆款原因。"""
     if not storyboard:
         return ""
     try:
-        from .utils import ollama_generate
-
         sb_preview = "\n".join(
             f"{r['时间']} {r['景别']}/{r['视角']}/{r['运镜']} {r['画面']}"
             for r in storyboard[:10]
@@ -172,7 +161,7 @@ def explain_viral_reason(storyboard: list[dict], keywords: list[str], full_text:
             f"分镜表:\n{sb_preview}\n\n"
             f"口播摘录:\n{full_text[:800]}"
         )
-        return ollama_generate(prompt, timeout=300).strip()
+        return llm_text(prompt, timeout=300).strip()
     except Exception:
         return ""
 
@@ -190,6 +179,7 @@ def render_markdown(
     storyboard: list[dict],
     viral_reason: str,
     full_text: str,
+    comments: list[str] | None = None,
 ) -> str:
     lines = [
         f"# {title}",
@@ -201,6 +191,11 @@ def render_markdown(
         "## 关键词",
         "、".join(keywords) if keywords else "(未提取)",
     ]
+    if comments:
+        lines += ["", "## 评论区高频词", "、".join(
+            _comment_keywords_by_freq(comments, 10)) if comments else "(无)",
+            "", "## 评论区摘录", ""]
+        lines += [f"- {c[:80]}" for c in comments[:10]]
     if viral_reason:
         lines += ["", "## 爆款原因分析", "", viral_reason]
     if storyboard:
@@ -231,6 +226,7 @@ def run_pipeline(
     frame_interval: float = 0.0,
     top_keywords: int = 15,
     vision: bool = False,
+    vision_backend: str = "codex",
     cookies: str | None = None,
 ) -> dict:
     """跑流水线。vision=False = 粗处理(转录+关键词); vision=True = 细处理(+分镜+爆款原因)。"""
@@ -263,19 +259,24 @@ def run_pipeline(
         print("[3/5] 抽帧 (场景检测, 每镜头取中间帧) ...")
         frames = extract_frames(video, workdir / "frames",
                                 interval=frame_interval)
-        print(f"[4/5] 视觉标注 {len(frames)} 帧 (本地 Ollama) ...")
-        frames_meta = annotate_frames(frames)
+        print(f"[4/5] 视觉标注 {len(frames)} 帧 (后端: {vision_backend}) ...")
+        frames_meta = annotate_frames(frames, backend=vision_backend)
         storyboard = build_storyboard(trans["segments"], frames_meta, duration)
     else:
         print("[3/5] 粗处理模式: 跳过抽帧/视觉 (细处理用 --vision)")
 
-    # 5. 关键词 + 报告
-    print("[5/5] 提取关键词, 生成报告 ...")
+    # 5. 关键词 + 报告 (口播关键词 + 评论高频词, 交叉验证)
+    print("[5/5] 提取关键词 (口播 + 评论区) ...")
     keywords = extract_keywords_llm(trans["full_text"], top=top_keywords) if trans["full_text"].strip() else []
+    comments = fetch_comments(url, cookies=cookies)
+    comment_keywords = extract_comment_keywords(comments) if comments else []
+    if comment_keywords:
+        # 评论词是"用户真实语言", 优先展示
+        keywords = list(dict.fromkeys(comment_keywords + keywords))[:top_keywords + 10]
     if vision:
         viral_reason = explain_viral_reason(storyboard, keywords, trans["full_text"])
     title = video.stem
-    md = render_markdown(title, url, duration, bgm, keywords, storyboard, viral_reason, trans["full_text"])
+    md = render_markdown(title, url, duration, bgm, keywords, storyboard, viral_reason, trans["full_text"], comments)
     report = workdir / f"{title}.md"
     report.write_text(md, encoding="utf-8")
 
@@ -283,6 +284,7 @@ def run_pipeline(
         "url": url, "title": title, "duration": duration, "bgm": bgm,
         "keywords": keywords, "storyboard": storyboard,
         "viral_reason": viral_reason, "transcript": trans["full_text"],
+        "comments": comments, "comment_keywords": comment_keywords,
     }
     (workdir / f"{title}.json").write_text(
         json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -306,6 +308,7 @@ def _run_local_file(
     frame_interval: float = 0.0,
     top_keywords: int = 15,
     vision: bool = False,
+    vision_backend: str = "codex",
 ) -> dict:
     """输入为本地视频文件时, 从转录开始跑。"""
     import json as _json
@@ -332,8 +335,8 @@ def _run_local_file(
         print("[3/4] 抽帧 (场景检测, 每镜头取中间帧) ...")
         frames = extract_frames(video, workdir / "frames",
                                 interval=frame_interval)
-        print(f"[4/4] 视觉标注 {len(frames)} 帧 ...")
-        frames_meta = annotate_frames(frames)
+        print(f"[4/4] 视觉标注 {len(frames)} 帧 (后端: {vision_backend}) ...")
+        frames_meta = annotate_frames(frames, backend=vision_backend)
         storyboard = build_storyboard(trans["segments"], frames_meta, duration)
     else:
         print("[3/4] 粗处理模式: 跳过抽帧/视觉 (细处理用 --vision)")
@@ -355,3 +358,205 @@ def _run_local_file(
     return {"report_path": report, "keywords": keywords,
             "storyboard": storyboard, "viral_reason": viral_reason,
             "transcript": trans["full_text"]}
+
+
+# ---------------------------------------------------------------------------
+# 5. 检索 + 筛选爆款 (search 子命令)
+# ---------------------------------------------------------------------------
+
+PLATFORM_PREFIX = {
+    "bilibili": "bilisearch",
+    "youtube": "ytsearch",
+    # 抖音/小红书无开放搜索 → 半自动: 用户从 App 复制链接到 urls-file
+}
+
+
+def fetch_comments(url: str, max_comments: int = 50, cookies: str | None = None) -> list[str]:
+    """抓取视频评论区文本 (yt-dlp getcomments)。平台支持有限: YouTube/B站可, 抖音/小红书通常无。
+
+    返回评论文本列表 (去重)。失败返回空列表 —— 评论是增强信息, 缺了不影响主流程。
+    """
+    import yt_dlp
+
+    ydl_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "getcomments": True,
+        "max_comments": max_comments,
+        "cookiefile": cookies,
+    }
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+            comments: list[str] = []
+            for c in (info.get("comments") or [])[:max_comments]:
+                text = (c.get("text") or "").strip()
+                if text and text not in comments:
+                    comments.append(text)
+            return comments
+    except Exception as e:
+        print(f"  (评论抓取不可用: {type(e).__name__})")
+        return []
+
+
+def extract_comment_keywords(comments: list[str], top: int = 10) -> list[str]:
+    """从评论区提取高频关键词。
+
+    优先本地 LLM (理解语义), 失败降级词频统计。评论是"用户真实语言",
+    是阶段 3 关键词交叉验证的黄金来源。
+    """
+    if not comments:
+        return []
+    try:
+        sample = "\n".join(comments[:40])[:2000]
+        prompt = (
+            "下面是某短视频的评论区(用户真实留言)。提取用户最关心/最常提到的"
+            f"{top} 个关键词(问题、需求、槽点、亮点), 用顿号分隔, 不要解释。\n\n评论:\n{sample}"
+        )
+        raw = llm_text(prompt, timeout=180)
+        raw = raw.replace("，", "、").replace(",", "、").strip()
+        words = [w.strip() for w in raw.split("、") if w.strip()]
+        if len(words) >= 3:
+            return words[:top]
+    except Exception:
+        pass
+    # 降级: 词频
+    return _comment_keywords_by_freq(comments, top)
+
+
+def _comment_keywords_by_freq(comments: list[str], top: int) -> list[str]:
+    """评论词频兜底: 高频出现的短语。"""
+    import re
+    from collections import Counter
+
+    freq: Counter = Counter()
+    for c in comments:
+        words = re.findall(r"[\u4e00-\u9fff]{2,6}|[a-zA-Z]{3,}", c.lower())
+        for w in words:
+            if w not in {"这个", "那个", "什么", "怎么", "可以", "就是", "还是", "没有", "不是", "真的", "感觉", "知道"}:
+                freq[w] += 1
+    return [w for w, _ in freq.most_common(top)]
+
+
+def search_videos(keyword: str, platform: str, limit: int = 10) -> list[dict]:
+    """用 yt-dlp 搜索关键词, 返回 [{title, view_count, like_count, duration, url}]。
+
+    支持 bilibili (bilisearch) / youtube (ytsearch)。
+    抖音/小红书反爬严格无开放搜索, 走半自动 urls-file 模式 (见 batch_analyze)。
+    """
+    import yt_dlp
+
+    prefix = PLATFORM_PREFIX.get(platform)
+    if not prefix:
+        raise ValueError(
+            f"平台 {platform} 无开放搜索。抖音/小红书请用半自动模式: "
+            "在 App 复制分享链接, 存到 txt 文件后用 --urls-file 批量拆解。"
+        )
+
+    ydl_opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "extract_flat": False,  # 需要真实播放量/点赞, 必须非 flat
+        "playlist_items": f"1-{limit}",
+        "skip_download": True,
+    }
+    results: list[dict] = []
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(f"{prefix}{limit}:{keyword}", download=False)
+        for entry in info.get("entries", []):
+            if not entry:
+                continue
+            url = entry.get("webpage_url") or entry.get("url")
+            if not url:
+                continue
+            results.append({
+                "title": entry.get("title", ""),
+                "view_count": entry.get("view_count") or 0,
+                "like_count": entry.get("like_count") or 0,
+                "duration": entry.get("duration") or 0,
+                "url": url,
+            })
+    # 按播放量排序 (播放量为 0 的排后面)
+    results.sort(key=lambda r: r["view_count"], reverse=True)
+    return results
+
+
+def search_and_analyze(
+    keyword: str,
+    platform: str,
+    top: int,
+    workdir,
+    model_size: str = "small",
+    frame_interval: float = 0.0,
+    top_keywords: int = 15,
+    vision: bool = False,
+    vision_backend: str = "codex",
+    cookies: str | None = None,
+) -> list[dict]:
+    """关键词 → 检索 → 按播放量筛选 TOP → 逐个拆解。"""
+    print(f"[检索] 关键词「{keyword}」平台 {platform} ...")
+    results = search_videos(keyword, platform, limit=max(top * 3, 10))
+    print(f"[筛选] 共 {len(results)} 条候选, 取播放量 TOP {top}")
+
+    analyzed = []
+    for i, r in enumerate(results[:top]):
+        print(f"\n===== 拆解 {i+1}/{top}: {r['title'][:40]} (播放 {r['view_count']}) =====")
+        try:
+            out = workdir / f"{i+1:02d}_{_safe_name(r['title'])}"
+            res = run_pipeline(r["url"], out, model_size=model_size,
+                               frame_interval=frame_interval,
+                               top_keywords=top_keywords, vision=vision,
+                               vision_backend=vision_backend, cookies=cookies)
+            res["source"] = r
+            analyzed.append(res)
+        except Exception as e:
+            print(f"  ⚠️ 拆解失败: {e}")
+    return analyzed
+
+
+def _safe_name(title: str) -> str:
+    import re
+    return re.sub(r'[\\/:*?"<>|]', "_", title)[:30]
+
+
+# ---------------------------------------------------------------------------
+# 6. 批量拆解 (半自动 urls-file 模式, 抖音/小红书用)
+# ---------------------------------------------------------------------------
+
+def batch_analyze(
+    urls_file: Path,
+    workdir,
+    model_size: str = "small",
+    frame_interval: float = 0.0,
+    top_keywords: int = 15,
+    vision: bool = False,
+    vision_backend: str = "codex",
+    cookies: str | None = None,
+) -> list[dict]:
+    """从 txt 文件批量读取视频链接逐个拆解。每行一个 URL (可带 # 注释)。
+
+    抖音/小红书半自动工作流:
+      1. 在 App 里搜关键词 → 看播放量挑爆款 → 点分享复制链接
+      2. 粘贴到 urls.txt (每行一个)
+      3. video-intel analyze --urls-file urls.txt --cookies cookies.txt
+    """
+    lines = [l.strip() for l in urls_file.read_text(encoding="utf-8").splitlines()
+             if l.strip() and not l.strip().startswith("#")]
+    if not lines:
+        raise ValueError(f"urls 文件为空: {urls_file}")
+
+    print(f"[批量] 共 {len(lines)} 条链接")
+    analyzed = []
+    for i, url in enumerate(lines):
+        print(f"\n===== 拆解 {i+1}/{len(lines)}: {url[:60]} =====")
+        try:
+            out = workdir / f"{i+1:02d}_{_safe_name(url.split('/')[-1][:20])}"
+            res = run_pipeline(url, out, model_size=model_size,
+                               frame_interval=frame_interval,
+                               top_keywords=top_keywords, vision=vision,
+                               vision_backend=vision_backend, cookies=cookies)
+            analyzed.append(res)
+        except Exception as e:
+            print(f"  ⚠️ 拆解失败: {e}")
+    return analyzed
